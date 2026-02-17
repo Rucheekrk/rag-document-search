@@ -12,3 +12,15 @@ venv/
 # IDE
 .vscode/
 
+# Secrets
+.env
+
+# Uploaded PDFs
+data/uploads/
+services/api/data/
+
+# Local models (Ollama / GGUF)
+models/
+
+# HuggingFace cache (optional but good)
+.cache/

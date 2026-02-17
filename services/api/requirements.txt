@@ -2,4 +2,8 @@ fastapi
 uvicorn[standard]
 psycopg2-binary
 python-multipart
-
+pypdf
+sentence-transformers
+torch
+python-dotenv
+requests
