@@ -7,6 +7,9 @@ import shutil
 import requests
 from fastapi.concurrency import run_in_threadpool
 from sentence_transformers import SentenceTransformer
+from fastapi.responses import StreamingResponse
+import json
+import time
 
 
 model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
@@ -234,7 +237,7 @@ def answer(
     if document_id:
         cur.execute(
             """
-            SELECT chunk_index, content
+            SELECT document_id, chunk_index, content
             FROM document_chunks
             WHERE document_id = %s AND embedding IS NOT NULL
             ORDER BY embedding <=> %s::vector
@@ -242,12 +245,10 @@ def answer(
             """,
             (document_id, qvec, top_k),
         )
-        rows = cur.fetchall()
-        sources = [r[1] for r in rows]
     else:
         cur.execute(
             """
-            SELECT content
+            SELECT document_id, chunk_index, content
             FROM document_chunks
             WHERE embedding IS NOT NULL
             ORDER BY embedding <=> %s::vector
@@ -255,18 +256,117 @@ def answer(
             """,
             (qvec, top_k),
         )
-        rows = cur.fetchall()
-        sources = [r[0] for r in rows]
 
+    rows = cur.fetchall()
     cur.close()
     conn.close()
 
-    context = "\n\n".join(sources)
+    sources = [
+        {"document_id": str(r[0]), "chunk_index": int(r[1]), "content": r[2]} for r in rows ]
 
-    prompt = f"""
-You are a helpful assistant.
-Answer ONLY using the context below.
-If answer not found, say: I don't know based on the provided documents.
+    context = "\n\n".join(
+        [
+            f"[Source {i+1} | doc={s['document_id']} chunk={s['chunk_index']}]\n{s['content']}"
+            for i, s in enumerate(sources)
+        ]
+    )
+
+    prompt = f"""Answer ONLY using the context below.
+When you use a fact, cite it like [Source 1], [Source 2], etc.
+If the answer is not in the context, say: I don't know based on the provided documents.
+
+Question:
+{q}
+
+Context:
+{context}
+
+Answer:
+"""
+    response = requests.post(
+        "http://localhost:11434/api/generate",
+        json={
+            "model": "llama3.2",
+            "prompt": prompt,
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": 250},
+        },
+        timeout=600,
+    )
+
+    answer_text = response.json()["response"]
+
+    return {
+        "question": q,
+        "answer": answer_text,
+        "citations": [
+            {"document_id": s["document_id"], "chunk_index": s["chunk_index"]}
+            for s in sources
+        ],
+    }
+
+
+@app.get("/answer_stream")
+def answer_stream(
+    q: str = Query(..., min_length=1),
+    document_id: str | None = None,
+    top_k: int = 5,
+):
+    # Convert user query into embedding vector
+    # This will be used for semantic similarity search in pgvector
+    qvec = model.encode(q, normalize_embeddings=True).tolist()
+
+    # Connect to database
+    conn = get_conn()
+    cur = conn.cursor()
+
+    # Retrieve top-k most semantically similar chunks
+    if document_id:
+        # Restrict search to a specific document
+        cur.execute(
+            """
+            SELECT document_id, chunk_index, content
+            FROM document_chunks
+            WHERE document_id = %s AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+            """,
+            (document_id, qvec, top_k),
+        )
+    else:
+        # Search across all documents
+        cur.execute(
+            """
+            SELECT document_id, chunk_index, content
+            FROM document_chunks
+            WHERE embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+            """,
+            (qvec, top_k),
+        )
+
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    # Structure retrieved chunks with metadata (for traceability)
+    sources = [
+        {"document_id": str(r[0]), "chunk_index": int(r[1]), "content": r[2]}
+        for r in rows
+    ]
+
+    # Build context block with citation markers
+    context = "\n\n".join(
+        [
+            f"[Source {i+1} | doc={s['document_id']} chunk={s['chunk_index']}]\n{s['content']}"
+            for i, s in enumerate(sources)
+        ]
+    )
+
+    # Construct RAG prompt (LLM constrained to provided context)
+    prompt = f"""Answer ONLY using the context.
+If not found, say: I don't know based on the provided documents.
 
 Question:
 {q}
@@ -277,18 +377,127 @@ Context:
 Answer:
 """
 
-    response = requests.post(
+    # Streaming generator function
+    # This yields incremental tokens back to the client
+    def gen():
+        # Send citations first (so frontend can render references immediately)
+        yield (json.dumps({
+            "type": "citations",
+            "data": [
+                {"document_id": s["document_id"], "chunk_index": s["chunk_index"]}
+                for s in sources
+            ]
+        }) + "\n")
+
+        # Call Ollama with streaming enabled
+        r = requests.post(
+            "http://localhost:11434/api/generate",
+            json={
+                "model": "llama3.2",
+                "prompt": prompt,
+                "stream": True,
+                "options": {"temperature": 0.2, "num_predict": 250},
+            },
+            stream=True,
+            timeout=600,
+        )
+
+        # Yield tokens as they arrive
+        for line in r.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            obj = json.loads(line)
+
+            # Each chunk of generated text
+            if "response" in obj and obj["response"]:
+                yield (json.dumps({"type": "token", "data": obj["response"]}) + "\n")
+
+            # Stop when generation finishes
+            if obj.get("done"):
+                yield (json.dumps({"type": "done"}) + "\n")
+                break
+
+    # Return streaming response (NDJSON format)
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+@app.get("/evaluate")
+def evaluate(
+    q: str = Query(..., min_length=1),
+    document_id: str | None = None,
+    top_k: int = 5,
+):
+    # Start overall timer
+    t0 = time.perf_counter()
+
+    # Measure embedding time
+    qvec = model.encode(q, normalize_embeddings=True).tolist()
+    t1 = time.perf_counter()
+
+    # Measure retrieval time
+    conn = get_conn()
+    cur = conn.cursor()
+
+    if document_id:
+        cur.execute(
+            """
+            SELECT document_id, chunk_index, content
+            FROM document_chunks
+            WHERE document_id = %s AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+            """,
+            (document_id, qvec, top_k),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT document_id, chunk_index, content
+            FROM document_chunks
+            WHERE embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+            """,
+            (qvec, top_k),
+        )
+
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    t2 = time.perf_counter()
+
+    # Build prompt (for token size estimation)
+    sources = [{"document_id": str(r[0]), "chunk_index": int(r[1]), "content": r[2]} for r in rows]
+    context = "\n\n".join([s["content"] for s in sources])
+    prompt = f"Question:\n{q}\n\nContext:\n{context}\n\nAnswer:\n"
+    t3 = time.perf_counter()
+
+    # Measure generation time
+    r = requests.post(
         "http://localhost:11434/api/generate",
         json={
             "model": "llama3.2",
             "prompt": prompt,
-            "stream": False
+            "stream": False,
+            "options": {"temperature": 0.2, "num_predict": 200},
         },
+        timeout=600,
     )
+    answer_text = r.json().get("response", "")
+    t4 = time.perf_counter()
 
-    answer_text = response.json()["response"]
-
+    # Return performance metrics
     return {
-        "question": q,
-        "answer": answer_text,
+        "query": q,
+        "top_k": top_k,
+        "num_chunks_used": len(sources),
+        "latency_ms": {
+            "embed": round((t1 - t0) * 1000, 2),
+            "retrieve": round((t2 - t1) * 1000, 2),
+            "prompt_build": round((t3 - t2) * 1000, 2),
+            "generate": round((t4 - t3) * 1000, 2),
+            "total": round((t4 - t0) * 1000, 2),
+        },
+        "answer_chars": len(answer_text),
     }
+
